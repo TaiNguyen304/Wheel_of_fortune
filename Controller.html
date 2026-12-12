@@ -1039,25 +1039,36 @@
             syncScoresToWheel(false);
         }
 
-        async function updateWheelStateFields(updates) {
-            if (!roomId) return;
-            const { data } = await supabase
-                .from('game_room_state')
-                .select('wheel_state')
-                .eq('room_id', roomId)
-                .single();
+        let wheelStateWriteQueue = Promise.resolve();
 
-            let currentState = {};
-            if (data && data.wheel_state) {
-                currentState = data.wheel_state;
-            }
+        function updateWheelStateFields(updates) {
+            if (!roomId) return Promise.resolve();
+            const task = wheelStateWriteQueue.then(async function () {
+                const { data } = await supabase
+                    .from('game_room_state')
+                    .select('wheel_state')
+                    .eq('room_id', roomId)
+                    .single();
 
-            const newState = Object.assign({}, currentState, updates);
+                let currentState = {};
+                if (data && data.wheel_state) {
+                    currentState = data.wheel_state;
+                }
 
-            await supabase
-                .from('game_room_state')
-                .update({ wheel_state: newState })
-                .eq('room_id', roomId);
+                const newState = Object.assign({}, currentState, updates);
+
+                await supabase
+                    .from('game_room_state')
+                    .update({
+                        wheel_state: newState,
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('room_id', roomId);
+            }).catch(function (err) {
+                console.warn('updateWheelStateFields error:', err);
+            });
+            wheelStateWriteQueue = task;
+            return task;
         }
 
         async function loadRoomState() {
@@ -1193,6 +1204,26 @@
             updateWheelStateFields({ currentRotation: currentRotation });
         }
 
+        let isChannelSubscribed = false;
+        let channelReconnectTimer = null;
+
+        function generateSoundCommandId() {
+            return Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        }
+
+        function scheduleControllerReconnect() {
+            if (!roomId || channelReconnectTimer) return;
+            channelReconnectTimer = setTimeout(function () {
+                channelReconnectTimer = null;
+                if (channel) {
+                    try { supabase.removeChannel(channel); } catch (e) {}
+                    channel = null;
+                }
+                isChannelSubscribed = false;
+                initChannel();
+            }, 2000);
+        }
+
         function initChannel() {
             if (!roomId || channel) return;
             channel = supabase.channel('wheel_room_' + roomId, {
@@ -1221,13 +1252,29 @@
                     sendEvent('pointer_visibility', { pointerName: 'blue', visible: globalPointerVisibility.blue !== false });
                 }
             });
-            channel.subscribe();
+            channel.subscribe(function (status) {
+                if (status === 'SUBSCRIBED') {
+                    isChannelSubscribed = true;
+                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    isChannelSubscribed = false;
+                    scheduleControllerReconnect();
+                }
+            });
         }
+
+        window.addEventListener('online', function () {
+            if (roomId && !isChannelSubscribed) {
+                scheduleControllerReconnect();
+            }
+        });
 
         function sendEvent(eventName, payloadData) {
             if (!roomId || !channel) {
                 showRoomError('Vui lòng chọn phòng trước khi điều khiển!');
                 return;
+            }
+            if (!isChannelSubscribed && channel.state !== 'joined') {
+                scheduleControllerReconnect();
             }
             channel.send({
                 type: 'broadcast',
@@ -1284,6 +1331,7 @@
             const spin = computeSpinTarget(startRot, duration, randomOffset, MIN_SPIN_ROTATIONS);
 
             currentRotation = spin.targetRot;
+            const soundCommandId = (savedSpinMusic && savedSpinMusic !== 'none') ? generateSoundCommandId() : null;
 
             sendEvent('spin_wheel', {
                 duration: spin.finalDuration,
@@ -1291,9 +1339,18 @@
                 startTime: startTime,
                 startRot: startRot,
                 minRotations: MIN_SPIN_ROTATIONS,
-                spinMusic: savedSpinMusic
+                spinMusic: savedSpinMusic,
+                soundCommandId: soundCommandId
             });
-            updateWheelStateFields({ currentRotation: currentRotation });
+            const spinStateUpdate = { currentRotation: currentRotation };
+            if (soundCommandId) {
+                spinStateUpdate.lastSound = {
+                    sound: savedSpinMusic,
+                    commandId: soundCommandId,
+                    timestamp: startTime
+                };
+            }
+            updateWheelStateFields(spinStateUpdate);
         }
 
         function setSpinMusicConfig() {
@@ -1696,10 +1753,19 @@
             setControllerActive(false);
         }
 
-        // BỔ SUNG: Hàm phát/dừng âm thanh theo phòng
+        // BỔ SUNG: Hàm phát/dừng âm thanh theo phòng (gửi Realtime + lưu DB fallback cho mọi mạng/thiết bị)
         function triggerSound(soundFile) {
             if (!roomId || !channel) { showRoomError('Vui lòng bấm "Tạo phòng mới" trước khi thao tác!'); return; }
-            sendEvent('play_sound', { sound: soundFile, timestamp: Date.now() });
+            const commandId = generateSoundCommandId();
+            const now = Date.now();
+            sendEvent('play_sound', { sound: soundFile, commandId: commandId, timestamp: now });
+            updateWheelStateFields({
+                lastSound: {
+                    sound: soundFile,
+                    commandId: commandId,
+                    timestamp: now
+                }
+            });
         }
 
         function easeTiltSubWheel(direction) {
